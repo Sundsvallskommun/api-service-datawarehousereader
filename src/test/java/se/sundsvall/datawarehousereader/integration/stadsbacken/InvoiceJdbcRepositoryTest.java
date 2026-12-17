@@ -105,6 +105,28 @@ class InvoiceJdbcRepositoryTest {
 		}
 
 		@Test
+		void getInvoices_foldsRowsOfInvoiceFunctionIntoInvoices() {
+			when(jdbcTemplate.query(anyString(), any(MapSqlParameterSource.class), ArgumentMatchers.<ResultSetExtractor<CustomerInvoiceResponse>>any()))
+				.thenReturn(CustomerInvoiceResponse.create());
+
+			repository.getInvoices(CustomerInvoiceQuery.create()
+				.withPage(1)
+				.withLimit(10)
+				.withCustomerIds("123456"));
+
+			verify(jdbcTemplate).query(
+				sqlCaptor.capture(),
+				any(MapSqlParameterSource.class),
+				ArgumentMatchers.<ResultSetExtractor<CustomerInvoiceResponse>>any());
+
+			assertThat(sqlCaptor.getValue())
+				.contains("FROM [kundinfo].[fnInvoiceWithPagingAndSort] ( :functionPageNumber, :functionPageSize, :organizationIds, :customerIds, :periodFrom, :periodTo, :sortBy ) AS invoice_row")
+				.contains("MAX(invoice_rows.InvoiceID) AS InvoiceID")
+				.contains("GROUP BY invoice_rows.InvoiceNumber")
+				.doesNotContain("fnInvoiceNumberWithPagingAndSort", "{invoiceColumns}", "{invoiceRowRanks}");
+		}
+
+		@Test
 		void getInvoices_withInvoiceNumbers_addsInvoiceNumberPredicate() {
 			when(jdbcTemplate.query(anyString(), any(MapSqlParameterSource.class), ArgumentMatchers.<ResultSetExtractor<CustomerInvoiceResponse>>any()))
 				.thenReturn(CustomerInvoiceResponse.create());
@@ -450,6 +472,18 @@ class InvoiceJdbcRepositoryTest {
 			assertThat(item.getPdfAvailable()).isNull();
 			assertThat(item.getTotalAmount()).isNull();
 			assertThat(item.getVat()).isNull();
+		}
+
+		@Test
+		void extractData_sortsFacilityIds() throws SQLException {
+			final var extractor = new CustomerInvoiceResponseExtractor(1, 10, null, null);
+			when(resultSet.next()).thenReturn(true, false);
+			when(resultSet.getString("FacilityId")).thenReturn("735999109290707203, 735999109121404639");
+			when(resultSet.getInt("FilteredTotalRecords")).thenReturn(1);
+
+			final var result = extractor.extractData(resultSet);
+
+			assertThat(result.getInvoices().getFirst().getFacilityIds()).containsExactly("735999109121404639", "735999109290707203");
 		}
 
 		@Test

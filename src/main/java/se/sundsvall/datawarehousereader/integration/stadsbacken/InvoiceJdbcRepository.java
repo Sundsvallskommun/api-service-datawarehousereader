@@ -75,13 +75,75 @@ public class InvoiceJdbcRepository {
 		"totalamount", "TotalAmount");
 
 	private static final String ORDER_BY_PLACEHOLDER = "{orderByColumns}";
+	private static final String INVOICE_COLUMNS_PLACEHOLDER = "{invoiceColumns}";
+	private static final String INVOICE_ROW_RANKS_PLACEHOLDER = "{invoiceRowRanks}";
 
 	/** Stable tie breaker so paging is deterministic when the primary sort column has duplicate values. */
 	private static final String TIE_BREAKER_COLUMN = "inner_query.InvoiceNumber";
 
+	/**
+	 * Folds the rows of one invoice into one row: distinct facility ids and descriptions are joined by ", ", the period
+	 * runs
+	 * from the earliest periodFrom to the latest periodTo, and MAX picks the remaining columns, which are the same on every
+	 * row. Expects the rows as invoice_rows, ranked by {@link #INVOICE_ROW_RANKS}.
+	 */
+	private static final String INVOICE_COLUMNS = """
+		MAX(invoice_rows.CustomerId) AS CustomerId,
+		MAX(invoice_rows.CustomerType) AS CustomerType,
+		STRING_AGG(CASE WHEN invoice_rows.facility_rank = 1 THEN invoice_rows.FacilityId END, ', ')
+		    WITHIN GROUP (ORDER BY invoice_rows.InvoiceDescription, invoice_rows.FacilityId) AS FacilityId,
+		STRING_AGG(CASE WHEN invoice_rows.description_rank = 1 THEN invoice_rows.InvoiceDescription END, ', ')
+		    WITHIN GROUP (ORDER BY invoice_rows.InvoiceDescription, invoice_rows.FacilityId) AS InvoiceDescription,
+		MAX(invoice_rows.InvoiceDate) AS InvoiceDate,
+		MAX(invoice_rows.InvoiceName) AS InvoiceName,
+		MAX(invoice_rows.InvoiceType) AS InvoiceType,
+		MAX(invoice_rows.InvoiceStatus) AS InvoiceStatus,
+		MAX(invoice_rows.OcrNumber) AS OcrNumber,
+		MAX(invoice_rows.DueDate) AS DueDate,
+		MIN(invoice_rows.periodFrom) AS periodFrom,
+		MAX(invoice_rows.periodTo) AS periodTo,
+		MAX(invoice_rows.TotalAmount) AS TotalAmount,
+		MAX(invoice_rows.AmountVatIncluded) AS AmountVatIncluded,
+		MAX(invoice_rows.AmountVatExcluded) AS AmountVatExcluded,
+		MAX(invoice_rows.VatEligiblaAmount) AS VatEligiblaAmount,
+		MAX(invoice_rows.Rounding) AS Rounding,
+		MAX(invoice_rows.OrganizationGroup) AS OrganizationGroup,
+		MAX(invoice_rows.OrganizationId) AS OrganizationId,
+		MAX(invoice_rows.Administration) AS Administration,
+		MAX(invoice_rows.Street) AS Street,
+		MAX(invoice_rows.PostalCode) AS PostalCode,
+		MAX(invoice_rows.City) AS City,
+		MAX(invoice_rows.CareOf) AS CareOf,
+		MAX(invoice_rows.InvoiceReference) AS InvoiceReference,
+		TRY_CAST(MAX(CAST(invoice_rows.pdfAvailable AS varchar(5))) AS bit) AS pdfAvailable""";
+
+	/** Ranks the rows of an invoice, so that every distinct facility id and description is aggregated once. */
+	private static final String INVOICE_ROW_RANKS = """
+		ROW_NUMBER() OVER (PARTITION BY invoice_row.InvoiceNumber, invoice_row.FacilityId ORDER BY (SELECT NULL)) AS facility_rank,
+		ROW_NUMBER() OVER (PARTITION BY invoice_row.InvoiceNumber, invoice_row.InvoiceDescription ORDER BY (SELECT NULL)) AS description_rank""";
+
+	/**
+	 * Reads one row per invoice and facility/service from fnInvoiceWithPagingAndSort and folds them into one row per
+	 * invoice
+	 * with {@link #INVOICE_COLUMNS}. The outer query then filters, orders and pages the invoices. This is used instead of
+	 * fnInvoiceNumberWithPagingAndSort, which returns the invoices already folded but reads the same data several times
+	 * over
+	 * and is therefore several times slower.
+	 */
 	private static final String SQL_TEMPLATE = """
 		SELECT inner_query.*, COUNT(*) OVER () AS FilteredTotalRecords
-		FROM [kundinfo].[fnInvoiceNumberWithPagingAndSort] ( :functionPageNumber, :functionPageSize, :organizationIds, :customerIds, :periodFrom, :periodTo, :sortBy ) AS inner_query
+		FROM (
+		    SELECT invoice_rows.InvoiceNumber,
+		           MAX(invoice_rows.InvoiceID) AS InvoiceID,
+		           MAX(invoice_rows.JointInvoiceid) AS JointInvoiceid,
+		           {invoiceColumns}
+		    FROM (
+		        SELECT invoice_row.*,
+		               {invoiceRowRanks}
+		        FROM [kundinfo].[fnInvoiceWithPagingAndSort] ( :functionPageNumber, :functionPageSize, :organizationIds, :customerIds, :periodFrom, :periodTo, :sortBy ) AS invoice_row
+		    ) AS invoice_rows
+		    GROUP BY invoice_rows.InvoiceNumber
+		) AS inner_query
 		WHERE (:invoiceStatus IS NULL OR inner_query.InvoiceStatus = :invoiceStatus)
 		  AND (:invoiceNumbers IS NULL OR inner_query.InvoiceNumber IN (
 		        SELECT CAST(value AS bigint) FROM STRING_SPLIT(:invoiceNumbers, ',')))
@@ -89,7 +151,9 @@ public class InvoiceJdbcRepository {
 		        SELECT 1 FROM STRING_SPLIT(:facilityIds, ',') facility
 		        WHERE inner_query.FacilityId LIKE '%' + LTRIM(RTRIM(facility.value)) + '%'))
 		ORDER BY {orderByColumns}
-		OFFSET :offset ROWS FETCH NEXT :fetch ROWS ONLY""";
+		OFFSET :offset ROWS FETCH NEXT :fetch ROWS ONLY"""
+		.replace(INVOICE_COLUMNS_PLACEHOLDER, INVOICE_COLUMNS)
+		.replace(INVOICE_ROW_RANKS_PLACEHOLDER, INVOICE_ROW_RANKS);
 
 	private final NamedParameterJdbcTemplate jdbcTemplate;
 
@@ -259,14 +323,15 @@ public class InvoiceJdbcRepository {
 
 		/**
 		 * The source FacilityId column may pack several facility ids as a comma separated string. Split it into discrete
-		 * ids so the response exposes a real list rather than a single comma separated value. Null/blank yields an empty
-		 * list.
+		 * ids so the response exposes a real list rather than a single comma separated value. The ids are sorted, so the
+		 * order is the same whichever statement produced them. Null/blank yields an empty list.
 		 */
 		private static List<String> toFacilityIds(final String facilityId) {
 			return ofNullable(facilityId)
 				.map(value -> Arrays.stream(value.split(","))
 					.map(String::trim)
 					.filter(not(String::isBlank))
+					.sorted()
 					.toList())
 				.orElseGet(List::of);
 		}
