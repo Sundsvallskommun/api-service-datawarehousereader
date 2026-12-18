@@ -11,6 +11,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import org.springframework.dao.DataAccessException;
 import org.springframework.data.domain.Sort;
 import org.springframework.jdbc.core.ResultSetExtractor;
@@ -21,6 +22,7 @@ import se.sundsvall.datawarehousereader.api.model.invoice.CustomerInvoice;
 import se.sundsvall.datawarehousereader.api.model.invoice.CustomerInvoiceResponse;
 import se.sundsvall.dept44.models.api.paging.PagingAndSortingMetaData;
 
+import static java.lang.Boolean.TRUE;
 import static java.util.Optional.ofNullable;
 import static java.util.function.Predicate.not;
 import static org.springframework.http.HttpStatus.INTERNAL_SERVER_ERROR;
@@ -77,15 +79,16 @@ public class InvoiceJdbcRepository {
 	private static final String ORDER_BY_PLACEHOLDER = "{orderByColumns}";
 	private static final String INVOICE_COLUMNS_PLACEHOLDER = "{invoiceColumns}";
 	private static final String INVOICE_ROW_RANKS_PLACEHOLDER = "{invoiceRowRanks}";
+	private static final String ROW_FILTERS_PLACEHOLDER = "{rowFilters}";
+	private static final String INVOICE_FILTERS_PLACEHOLDER = "{invoiceFilters}";
 
 	/** Stable tie breaker so paging is deterministic when the primary sort column has duplicate values. */
 	private static final String TIE_BREAKER_COLUMN = "inner_query.InvoiceNumber";
 
 	/**
-	 * Folds the rows of one invoice into one row: distinct facility ids and descriptions are joined by ", ", the period
-	 * runs
-	 * from the earliest periodFrom to the latest periodTo, and MAX picks the remaining columns, which are the same on every
-	 * row. Expects the rows as invoice_rows, ranked by {@link #INVOICE_ROW_RANKS}.
+	 * Folds the rows of one invoice into one row. Distinct facility ids and descriptions are joined by ", ",
+	 * the period runs from the earliest periodFrom to the latest periodTo, and MAX picks the remaining columns,
+	 * which are the same on every row. Expects the rows as invoice_rows, ranked by {@link #INVOICE_ROW_RANKS}.
 	 */
 	private static final String INVOICE_COLUMNS = """
 		MAX(invoice_rows.CustomerId) AS CustomerId,
@@ -123,12 +126,10 @@ public class InvoiceJdbcRepository {
 		ROW_NUMBER() OVER (PARTITION BY invoice_row.InvoiceNumber, invoice_row.InvoiceDescription ORDER BY (SELECT NULL)) AS description_rank""";
 
 	/**
-	 * Reads one row per invoice and facility/service from fnInvoiceWithPagingAndSort and folds them into one row per
-	 * invoice
-	 * with {@link #INVOICE_COLUMNS}. The outer query then filters, orders and pages the invoices. This is used instead of
-	 * fnInvoiceNumberWithPagingAndSort, which returns the invoices already folded but reads the same data several times
-	 * over
-	 * and is therefore several times slower.
+	 * Reads one row per invoice and facility/service from fnInvoiceWithPagingAndSort and folds them into one row
+	 * per invoice with {@link #INVOICE_COLUMNS}. The outer query then filters, orders and pages the invoices.
+	 * This is used instead of fnInvoiceNumberWithPagingAndSort, which returns the invoices already folded but
+	 * reads the same data several times over and is therefore several times slower.
 	 */
 	private static final String SQL_TEMPLATE = """
 		SELECT inner_query.*, COUNT(*) OVER () AS FilteredTotalRecords
@@ -155,6 +156,49 @@ public class InvoiceJdbcRepository {
 		.replace(INVOICE_COLUMNS_PLACEHOLDER, INVOICE_COLUMNS)
 		.replace(INVOICE_ROW_RANKS_PLACEHOLDER, INVOICE_ROW_RANKS);
 
+	/**
+	 * Reads the requested invoice numbers from vInvoice_Test_251126 and folds them with {@link #INVOICE_COLUMNS}.
+	 * The view lacks the invoice id, which is read from fnInvoiceDetails, and the joint invoice id, which is left
+	 * empty. Rows without a period are left out, as the functions leave them out. The optional filters are added
+	 * by {@link #buildViewSql(CustomerInvoiceQuery, String)}.
+	 */
+	private static final String VIEW_SQL_TEMPLATE = """
+		SELECT inner_query.*,
+		       (SELECT MAX(details.invoiceid)
+		          FROM [kundinfo].[fnInvoiceDetails] ( inner_query.InvoiceNumber, NULL ) AS details) AS InvoiceID,
+		       CAST(NULL AS bigint) AS JointInvoiceid,
+		       COUNT(*) OVER () AS FilteredTotalRecords
+		FROM (
+		    SELECT CAST(invoice_rows.InvoiceNumber AS bigint) AS InvoiceNumber,
+		           {invoiceColumns}
+		    FROM (
+		        SELECT invoice_row.*,
+		               {invoiceRowRanks}
+		        FROM [kundinfo].[vInvoice_Test_251126] AS invoice_row
+		        WHERE invoice_row.CustomerId IN (SELECT CAST(LTRIM(RTRIM(value)) AS varchar(50)) FROM STRING_SPLIT(:customerIds, ','))
+		          AND invoice_row.InvoiceNumber IN (SELECT CAST(LTRIM(RTRIM(value)) AS varchar(50)) FROM STRING_SPLIT(:invoiceNumbers, ','))
+		          AND invoice_row.periodFrom IS NOT NULL
+		          AND invoice_row.periodTo IS NOT NULL
+		          {rowFilters}
+		    ) AS invoice_rows
+		    GROUP BY invoice_rows.InvoiceNumber
+		) AS inner_query
+		{invoiceFilters}
+		ORDER BY {orderByColumns}
+		OFFSET :offset ROWS FETCH NEXT :fetch ROWS ONLY"""
+		.replace(INVOICE_COLUMNS_PLACEHOLDER, INVOICE_COLUMNS)
+		.replace(INVOICE_ROW_RANKS_PLACEHOLDER, INVOICE_ROW_RANKS);
+
+	// Optional filters for VIEW_SQL_TEMPLATE. Row filters narrow the view down before aggregation, as the functions filter
+	// organization and period per row. Invoice filters apply to the aggregated invoice, as SQL_TEMPLATE does.
+	private static final String VIEW_ORGANIZATION_FILTER = "AND invoice_row.OrganizationId IN (SELECT CAST(LTRIM(RTRIM(value)) AS varchar(20)) FROM STRING_SPLIT(:organizationIds, ','))";
+	private static final String VIEW_PERIOD_FROM_FILTER = "AND invoice_row.periodFrom >= :periodFrom";
+	private static final String VIEW_PERIOD_TO_FILTER = "AND invoice_row.periodTo <= :periodTo";
+	private static final String VIEW_STATUS_FILTER = "inner_query.InvoiceStatus = :invoiceStatus";
+	private static final String VIEW_FACILITY_FILTER = """
+		EXISTS (SELECT 1 FROM STRING_SPLIT(:facilityIds, ',') facility
+		        WHERE inner_query.FacilityId LIKE '%' + LTRIM(RTRIM(facility.value)) + '%')""";
+
 	private final NamedParameterJdbcTemplate jdbcTemplate;
 
 	public InvoiceJdbcRepository(final NamedParameterJdbcTemplate jdbcTemplate) {
@@ -164,8 +208,6 @@ public class InvoiceJdbcRepository {
 	public CustomerInvoiceResponse getInvoices(final CustomerInvoiceQuery query) {
 		final var sortColumns = resolveSortColumns(query.getSortBy());
 		final var sortDirection = resolveSortDirection(query.getSortDirection());
-		final var metadataSortBy = isSupplied(query.getSortBy()) ? sortColumns : null;
-		final var metadataSortDirection = metadataSortBy != null ? sortDirection : null;
 
 		final var parameters = new MapSqlParameterSource()
 			.addValue(FUNCTION_PAGE_NUMBER, 1)
@@ -183,8 +225,92 @@ public class InvoiceJdbcRepository {
 
 		final var sql = SQL_TEMPLATE.replace(ORDER_BY_PLACEHOLDER, buildOrderByColumns(sortColumns, sortDirection));
 
-		return jdbcTemplate.query(sql, parameters,
-			new CustomerInvoiceResponseExtractor(query.getPage(), query.getLimit(), metadataSortBy, metadataSortDirection));
+		return jdbcTemplate.query(sql, parameters, createExtractor(query, sortColumns, sortDirection));
+	}
+
+	/**
+	 * Looks the requested invoices up in the invoice view, which can be narrowed down to the invoice numbers
+	 * before anything is read. The view lacks the invoice history and keeps invoices without a pdf, so its answer
+	 * is only used when every requested invoice was found and has a pdf. Otherwise empty is returned, and the
+	 * invoices are read with {@link #getInvoices(CustomerInvoiceQuery)}.
+	 */
+	public Optional<CustomerInvoiceResponse> findInvoicesInView(final CustomerInvoiceQuery query) {
+		if (query.getCustomerIds() == null || query.getInvoiceNumbers() == null) {
+			return Optional.empty();
+		}
+
+		final var sortColumns = resolveSortColumns(query.getSortBy());
+		final var sortDirection = resolveSortDirection(query.getSortDirection());
+
+		final var parameters = new MapSqlParameterSource()
+			.addValue(CUSTOMER_IDS, query.getCustomerIds())
+			.addValue(INVOICE_NUMBERS, query.getInvoiceNumbers())
+			.addValue(ORGANIZATION_IDS, query.getOrganizationIds())
+			.addValue(PERIOD_FROM, query.getPeriodFrom())
+			.addValue(PERIOD_TO, query.getPeriodTo())
+			.addValue(INVOICE_STATUS, query.getStatus())
+			.addValue(FACILITY_IDS, query.getFacilityIds())
+			.addValue(OFFSET, (query.getPage() - 1) * query.getLimit())
+			.addValue(FETCH, query.getLimit());
+
+		final var sql = buildViewSql(query, buildOrderByColumns(sortColumns, sortDirection));
+
+		return ofNullable(jdbcTemplate.query(sql, parameters, createExtractor(query, sortColumns, sortDirection)))
+			.filter(response -> containsAllWithPdf(response, query.getInvoiceNumbers()));
+	}
+
+	/**
+	 * Adds only the filters actually supplied. Catch-all "IS NULL OR" predicates are avoided on purpose: the plan
+	 * cached for a statement is reused whatever the parameters, and with such predicates SQL Server reads every
+	 * invoice of the customer even when an invoice number is given.
+	 */
+	private static String buildViewSql(final CustomerInvoiceQuery query, final String orderByColumns) {
+		final var rowFilters = new ArrayList<String>();
+		if (query.getOrganizationIds() != null) {
+			rowFilters.add(VIEW_ORGANIZATION_FILTER);
+		}
+		if (query.getPeriodFrom() != null) {
+			rowFilters.add(VIEW_PERIOD_FROM_FILTER);
+		}
+		if (query.getPeriodTo() != null) {
+			rowFilters.add(VIEW_PERIOD_TO_FILTER);
+		}
+
+		final var invoiceFilters = new ArrayList<String>();
+		if (query.getStatus() != null) {
+			invoiceFilters.add(VIEW_STATUS_FILTER);
+		}
+		if (query.getFacilityIds() != null) {
+			invoiceFilters.add(VIEW_FACILITY_FILTER);
+		}
+
+		return VIEW_SQL_TEMPLATE
+			.replace(ROW_FILTERS_PLACEHOLDER, String.join(" ", rowFilters))
+			.replace(INVOICE_FILTERS_PLACEHOLDER, invoiceFilters.isEmpty() ? "" : "WHERE " + String.join(" AND ", invoiceFilters))
+			.replace(ORDER_BY_PLACEHOLDER, orderByColumns);
+	}
+
+	/**
+	 * The view's answer is complete only when every requested invoice is on the returned page, and the function is only
+	 * known to include an invoice the view returns when that invoice has a pdf.
+	 */
+	private static boolean containsAllWithPdf(final CustomerInvoiceResponse response, final String invoiceNumbers) {
+		final var requested = Arrays.stream(invoiceNumbers.split(","))
+			.map(String::trim)
+			.filter(not(String::isBlank))
+			.distinct()
+			.count();
+		final var invoices = ofNullable(response.getInvoices()).orElseGet(List::of);
+
+		return invoices.size() == requested
+			&& invoices.stream().allMatch(invoice -> TRUE.equals(invoice.getPdfAvailable()));
+	}
+
+	/** The sort order is only echoed back in the metadata when the caller asked for one. */
+	private static CustomerInvoiceResponseExtractor createExtractor(final CustomerInvoiceQuery query, final List<String> sortColumns, final Sort.Direction sortDirection) {
+		final var metadataSortBy = isSupplied(query.getSortBy()) ? sortColumns : null;
+		final var metadataSortDirection = metadataSortBy != null ? sortDirection : null;
+		return new CustomerInvoiceResponseExtractor(query.getPage(), query.getLimit(), metadataSortBy, metadataSortDirection);
 	}
 
 	/**

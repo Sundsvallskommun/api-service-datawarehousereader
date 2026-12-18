@@ -14,6 +14,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.ArgumentMatchers;
@@ -26,6 +27,7 @@ import org.springframework.jdbc.core.ResultSetExtractor;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import se.sundsvall.datawarehousereader.api.model.CustomerType;
+import se.sundsvall.datawarehousereader.api.model.invoice.CustomerInvoice;
 import se.sundsvall.datawarehousereader.api.model.invoice.CustomerInvoiceResponse;
 import se.sundsvall.datawarehousereader.integration.stadsbacken.InvoiceJdbcRepository.CustomerInvoiceResponseExtractor;
 
@@ -33,6 +35,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
@@ -261,6 +264,145 @@ class InvoiceJdbcRepositoryTest {
 	}
 
 	@Nested
+	class FindInvoicesInView {
+
+		@Test
+		void findInvoicesInView_withoutInvoiceNumbers_returnsEmptyWithoutQuerying() {
+			final var result = repository.findInvoicesInView(CustomerInvoiceQuery.create()
+				.withPage(1)
+				.withLimit(10)
+				.withCustomerIds("123456"));
+
+			assertThat(result).isEmpty();
+			verifyNoInteractions(jdbcTemplate);
+		}
+
+		@Test
+		void findInvoicesInView_withoutCustomerIds_returnsEmptyWithoutQuerying() {
+			final var result = repository.findInvoicesInView(CustomerInvoiceQuery.create()
+				.withPage(1)
+				.withLimit(10)
+				.withInvoiceNumbers("123456789"));
+
+			assertThat(result).isEmpty();
+			verifyNoInteractions(jdbcTemplate);
+		}
+
+		@Test
+		void findInvoicesInView_withOnlyCustomerAndInvoiceNumbers_addsNoOptionalFilters() {
+			when(jdbcTemplate.query(anyString(), any(MapSqlParameterSource.class), ArgumentMatchers.<ResultSetExtractor<CustomerInvoiceResponse>>any()))
+				.thenReturn(response(invoice(123456789L, true)));
+
+			repository.findInvoicesInView(query("123456789").withLimit(1));
+
+			verify(jdbcTemplate).query(
+				sqlCaptor.capture(),
+				parametersCaptor.capture(),
+				ArgumentMatchers.<ResultSetExtractor<CustomerInvoiceResponse>>any());
+
+			assertThat(sqlCaptor.getValue())
+				.contains("FROM [kundinfo].[vInvoice_Test_251126] AS invoice_row")
+				.contains("STRING_SPLIT(:customerIds, ',')")
+				.contains("STRING_SPLIT(:invoiceNumbers, ',')")
+				.contains("AND invoice_row.periodFrom IS NOT NULL")
+				.contains("AND invoice_row.periodTo IS NOT NULL")
+				.contains("FROM [kundinfo].[fnInvoiceDetails] ( inner_query.InvoiceNumber, NULL ) AS details")
+				.doesNotContain(":organizationIds", ":periodFrom", ":periodTo", ":invoiceStatus", ":facilityIds", "IS NULL OR",
+					"{rowFilters}", "{invoiceFilters}", "{orderByColumns}", "{invoiceColumns}", "{invoiceRowRanks}");
+			final var params = parametersCaptor.getValue();
+			assertThat(params.getValue("customerIds")).isEqualTo("123456");
+			assertThat(params.getValue("invoiceNumbers")).isEqualTo("123456789");
+			assertThat(params.getValue("offset")).isEqualTo(0);
+			assertThat(params.getValue("fetch")).isEqualTo(1);
+		}
+
+		@Test
+		void findInvoicesInView_withAllFilters_addsEveryFilter() {
+			when(jdbcTemplate.query(anyString(), any(MapSqlParameterSource.class), ArgumentMatchers.<ResultSetExtractor<CustomerInvoiceResponse>>any()))
+				.thenReturn(response(invoice(123456789L, true)));
+
+			repository.findInvoicesInView(query("123456789")
+				.withOrganizationIds("5564786647")
+				.withPeriodFrom(LocalDate.of(2025, Month.JANUARY, 1))
+				.withPeriodTo(LocalDate.of(2025, Month.DECEMBER, 31))
+				.withStatus("Betalad")
+				.withFacilityIds("123456789012345670")
+				.withSortBy(List.of("InvoiceNumber"))
+				.withSortDirection(Sort.Direction.DESC));
+
+			verify(jdbcTemplate).query(
+				sqlCaptor.capture(),
+				parametersCaptor.capture(),
+				ArgumentMatchers.<ResultSetExtractor<CustomerInvoiceResponse>>any());
+
+			assertThat(sqlCaptor.getValue())
+				.contains("AND invoice_row.OrganizationId IN (SELECT CAST(LTRIM(RTRIM(value)) AS varchar(20)) FROM STRING_SPLIT(:organizationIds, ','))")
+				.contains("AND invoice_row.periodFrom >= :periodFrom")
+				.contains("AND invoice_row.periodTo <= :periodTo")
+				.contains("WHERE inner_query.InvoiceStatus = :invoiceStatus AND EXISTS (SELECT 1 FROM STRING_SPLIT(:facilityIds, ',') facility")
+				.contains("ORDER BY inner_query.InvoiceNumber DESC")
+				.doesNotContain("IS NULL OR");
+			final var params = parametersCaptor.getValue();
+			assertThat(params.getValue("organizationIds")).isEqualTo("5564786647");
+			assertThat(params.getValue("periodFrom")).isEqualTo(LocalDate.of(2025, Month.JANUARY, 1));
+			assertThat(params.getValue("periodTo")).isEqualTo(LocalDate.of(2025, Month.DECEMBER, 31));
+			assertThat(params.getValue("invoiceStatus")).isEqualTo("Betalad");
+			assertThat(params.getValue("facilityIds")).isEqualTo("123456789012345670");
+		}
+
+		@Test
+		void findInvoicesInView_everyInvoiceFoundWithPdf_returnsResponse() {
+			final var response = response(invoice(123456789L, true), invoice(123456790L, true));
+			when(jdbcTemplate.query(anyString(), any(MapSqlParameterSource.class), ArgumentMatchers.<ResultSetExtractor<CustomerInvoiceResponse>>any()))
+				.thenReturn(response);
+
+			final var result = repository.findInvoicesInView(query("123456789, 123456790"));
+
+			assertThat(result).containsSame(response);
+		}
+
+		@Test
+		void findInvoicesInView_invoiceMissing_returnsEmpty() {
+			when(jdbcTemplate.query(anyString(), any(MapSqlParameterSource.class), ArgumentMatchers.<ResultSetExtractor<CustomerInvoiceResponse>>any()))
+				.thenReturn(response(invoice(123456789L, true)));
+
+			final var result = repository.findInvoicesInView(query("123456789,123456790"));
+
+			assertThat(result).isEmpty();
+		}
+
+		@ParameterizedTest
+		@NullSource
+		@ValueSource(booleans = false)
+		void findInvoicesInView_invoiceWithoutPdf_returnsEmpty(final Boolean pdfAvailable) {
+			when(jdbcTemplate.query(anyString(), any(MapSqlParameterSource.class), ArgumentMatchers.<ResultSetExtractor<CustomerInvoiceResponse>>any()))
+				.thenReturn(response(invoice(123456789L, true), invoice(123456790L, pdfAvailable)));
+
+			final var result = repository.findInvoicesInView(query("123456789,123456790"));
+
+			assertThat(result).isEmpty();
+		}
+
+		private CustomerInvoiceQuery query(final String invoiceNumbers) {
+			return CustomerInvoiceQuery.create()
+				.withPage(1)
+				.withLimit(10)
+				.withCustomerIds("123456")
+				.withInvoiceNumbers(invoiceNumbers);
+		}
+
+		private CustomerInvoice invoice(final long invoiceNumber, final Boolean pdfAvailable) {
+			return CustomerInvoice.create()
+				.withInvoiceNumber(invoiceNumber)
+				.withPdfAvailable(pdfAvailable);
+		}
+
+		private CustomerInvoiceResponse response(final CustomerInvoice... invoices) {
+			return CustomerInvoiceResponse.create().withInvoices(List.of(invoices));
+		}
+	}
+
+	@Nested
 	class ResolveSortColumns {
 
 		@ParameterizedTest
@@ -478,6 +620,7 @@ class InvoiceJdbcRepositoryTest {
 		void extractData_sortsFacilityIds() throws SQLException {
 			final var extractor = new CustomerInvoiceResponseExtractor(1, 10, null, null);
 			when(resultSet.next()).thenReturn(true, false);
+			when(resultSet.getString(anyString())).thenReturn(null);
 			when(resultSet.getString("FacilityId")).thenReturn("735999109290707203, 735999109121404639");
 			when(resultSet.getInt("FilteredTotalRecords")).thenReturn(1);
 

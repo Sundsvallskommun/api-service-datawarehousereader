@@ -122,7 +122,7 @@ CREATE OR ALTER FUNCTION kundinfo.fnInvoiceDetails(
 
 -- Not how it works in datalagret - there fnInvoiceWithPagingAndSort returns one row per invoice and facility/service,
 -- which InvoiceJdbcRepository folds into one row per invoice. The table behind the stand-ins holds one row per invoice,
--- so this stand in returns what the stand in for fnInvoiceNumberWithPagingAndSort returns.
+-- so this stand-in returns what the stand-in for fnInvoiceNumberWithPagingAndSort returns.
 CREATE OR ALTER FUNCTION kundinfo.fnInvoiceWithPagingAndSort(
       @PageNumber      int,
       @PageSize        int,
@@ -136,3 +136,11 @@ CREATE OR ALTER FUNCTION kundinfo.fnInvoiceWithPagingAndSort(
   RETURN
       SELECT *
       FROM kundinfo.fnInvoiceNumberWithPagingAndSort(@PageNumber, @PageSize, @organizationid, @CustomerId, @periodFrom, @periodTo, @SortBy);
+
+-- In datalagret kundinfo.vInvoice_Test_251126 is a view that also holds periodFrom, periodTo and InvoiceReference, which
+-- InvoiceJdbcRepository reads when it looks invoices up by invoice number. The table generated from InvoiceEntity lacks
+-- them, so they are added here, derived the same way as in the stand-in for fnInvoiceNumberWithPagingAndSort.
+ALTER TABLE kundinfo.vInvoice_Test_251126 ADD
+    periodFrom AS CAST(InvoiceDate AS date),
+    periodTo AS CAST(DATEADD(day, 30, InvoiceDate) AS date),
+    InvoiceReference AS CAST(NULL AS nvarchar(255));

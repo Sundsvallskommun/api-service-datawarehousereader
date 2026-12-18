@@ -76,7 +76,10 @@ public class InvoiceService {
 			.withSortBy(parameters.getSortBy())
 			.withSortDirection(parameters.getSortDirection());
 
-		final var response = invoiceJdbcRepository.getInvoices(query);
+		// A lookup of specific invoices is answered from the invoice view when the view can answer it in full, which takes
+		// little to no time. Everything else, and every lookup the view cannot answer in full, reads the customer's invoices.
+		final var response = invoiceJdbcRepository.findInvoicesInView(query)
+			.orElseGet(() -> invoiceJdbcRepository.getInvoices(query));
 
 		final var invoices = ofNullable(response.getInvoices()).orElse(emptyList());
 		final var detailsByInvoiceNumber = fetchDetails(invoices);

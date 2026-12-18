@@ -4,6 +4,7 @@ import java.time.LocalDate;
 import java.time.Month;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -172,6 +173,7 @@ class InvoiceServiceTest {
 		assertThat(result.getInvoices().get(1).getDetails()).containsExactly(detailB);
 
 		final var queryCaptor = ArgumentCaptor.forClass(CustomerInvoiceQuery.class);
+		verify(invoiceJdbcRepositoryMock).findInvoicesInView(any(CustomerInvoiceQuery.class));
 		verify(invoiceJdbcRepositoryMock).getInvoices(queryCaptor.capture());
 		final var query = queryCaptor.getValue();
 		assertThat(query.getPage()).isEqualTo(2);
@@ -198,6 +200,7 @@ class InvoiceServiceTest {
 		service.getInvoicesForCustomer(parameters);
 
 		final var queryCaptor = ArgumentCaptor.forClass(CustomerInvoiceQuery.class);
+		verify(invoiceJdbcRepositoryMock).findInvoicesInView(any(CustomerInvoiceQuery.class));
 		verify(invoiceJdbcRepositoryMock).getInvoices(queryCaptor.capture());
 		final var query = queryCaptor.getValue();
 		assertThat(query.getCustomerIds()).isEqualTo("123456,600606");
@@ -221,6 +224,7 @@ class InvoiceServiceTest {
 		service.getInvoicesForCustomer(parameters);
 
 		final var queryCaptor = ArgumentCaptor.forClass(CustomerInvoiceQuery.class);
+		verify(invoiceJdbcRepositoryMock).findInvoicesInView(any(CustomerInvoiceQuery.class));
 		verify(invoiceJdbcRepositoryMock).getInvoices(queryCaptor.capture());
 		assertThat(queryCaptor.getValue().getInvoiceNumbers()).isEqualTo("295334999,60003118415");
 	}
@@ -236,6 +240,7 @@ class InvoiceServiceTest {
 		final var result = service.getInvoicesForCustomer(parameters);
 
 		assertThat(result.getInvoices()).isEmpty();
+		verify(invoiceJdbcRepositoryMock).findInvoicesInView(any(CustomerInvoiceQuery.class));
 		verify(invoiceJdbcRepositoryMock).getInvoices(any(CustomerInvoiceQuery.class));
 	}
 
@@ -254,6 +259,7 @@ class InvoiceServiceTest {
 		final var result = service.getInvoicesForCustomer(parameters);
 
 		assertThat(result.getInvoices().getFirst().getDetails()).isEmpty();
+		verify(invoiceJdbcRepositoryMock).findInvoicesInView(any(CustomerInvoiceQuery.class));
 		verify(invoiceJdbcRepositoryMock).getInvoices(any(CustomerInvoiceQuery.class));
 		verify(invoiceDetailJdbcRepositoryMock).getInvoiceDetails(List.of(1L));
 	}
@@ -269,6 +275,7 @@ class InvoiceServiceTest {
 		final var result = service.getInvoicesForCustomer(parameters);
 
 		assertThat(result.getInvoices().getFirst().getDetails()).isEmpty();
+		verify(invoiceJdbcRepositoryMock).findInvoicesInView(any(CustomerInvoiceQuery.class));
 		verify(invoiceJdbcRepositoryMock).getInvoices(any(CustomerInvoiceQuery.class));
 	}
 
@@ -282,7 +289,29 @@ class InvoiceServiceTest {
 		final var result = service.getInvoicesForCustomer(parameters);
 
 		assertThat(result.getInvoices()).isNull();
+		verify(invoiceJdbcRepositoryMock).findInvoicesInView(any(CustomerInvoiceQuery.class));
 		verify(invoiceJdbcRepositoryMock).getInvoices(any(CustomerInvoiceQuery.class));
+	}
+
+	@Test
+	void getInvoicesForCustomer_answeredByView_doesNotReadAllInvoices() {
+		final var invoiceNumber = 295334999L;
+		final var parameters = CustomerInvoiceParameters.create()
+			.withCustomerNumbers(List.of("123456"))
+			.withInvoiceNumbers(List.of(invoiceNumber));
+		final var viewResponse = CustomerInvoiceResponse.create()
+			.withInvoices(List.of(CustomerInvoice.create().withInvoiceNumber(invoiceNumber)));
+		final var detail = InvoiceDetail.create().withInvoiceNumber(invoiceNumber);
+
+		when(invoiceJdbcRepositoryMock.findInvoicesInView(any(CustomerInvoiceQuery.class))).thenReturn(Optional.of(viewResponse));
+		when(invoiceDetailJdbcRepositoryMock.getInvoiceDetails(List.of(invoiceNumber))).thenReturn(List.of(detail));
+
+		final var result = service.getInvoicesForCustomer(parameters);
+
+		assertThat(result).isSameAs(viewResponse);
+		assertThat(result.getInvoices().getFirst().getDetails()).containsExactly(detail);
+		verify(invoiceJdbcRepositoryMock).findInvoicesInView(any(CustomerInvoiceQuery.class));
+		verify(invoiceDetailJdbcRepositoryMock).getInvoiceDetails(List.of(invoiceNumber));
 	}
 
 	@Test
