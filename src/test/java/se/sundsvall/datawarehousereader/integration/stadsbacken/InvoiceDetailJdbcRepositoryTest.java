@@ -18,7 +18,7 @@ import static org.springframework.boot.jdbc.test.autoconfigure.AutoConfigureTest
  * Invoice detail repository tests.
  *
  * @see src/test/resources/db/scripts/testdata.sql for data setup, and
- *      src/test/resources/db/scripts/functions.sql for the stand in for kundinfo.fnInvoiceDetails.
+ *      src/test/resources/db/scripts/functions.sql for the stand-in for kundinfo.fnInvoiceDetails.
  */
 @DataJpaTest
 @AutoConfigureTestDatabase(replace = NONE)
